@@ -174,6 +174,7 @@ export enum HTMLInputTypes {
     'tel' = 'tel',
     'url' = 'url',
     'hidden' = 'hidden',
+    'color' = 'color',
 }
 
 export interface InputProps extends BaseDccProps<InputProps> {
@@ -1513,6 +1514,12 @@ export interface LinkProps {
      * Controls whether or not the page will refresh when the link is clicked
      */
     refresh?: boolean;
+
+    /**
+     * Controls whether or not the page will scroll to the top when the link is
+     * clicked. Defaults to true.
+     */
+    scrollToTop?: boolean;
 
     /**
      * Adds the title attribute to your link, which can contain supplementary

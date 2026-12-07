@@ -28,6 +28,7 @@ try:
         Blueprint,
         g as quart_g,
         has_request_context,
+        has_websocket_context,
         redirect,
         websocket,
     )
@@ -76,7 +77,7 @@ from .ws import (
     make_stream_frame_emitter,
     shutdown_ws_connection,
 )
-from ._utils import format_traceback_html
+from ._utils import call_after_request_hook, format_traceback_html
 
 if TYPE_CHECKING:
     from dash import Dash
@@ -253,15 +254,16 @@ class QuartDashServer(BaseDashServer[Quart]):
 
     def before_request(self, func: _t.Callable[[], _t.Any]):
         self.server.before_request(func)
+        # Also gate the WebSocket handshake, so the WebSocket callback
+        # transport gets the same access check as HTTP.
+        self.server.before_websocket(func)
 
     def after_request(self, func: _t.Callable[[], _t.Any]):
         @self.server.after_request
         async def _after(response):
-            if func is not None:
-                result = func()
-                if inspect.iscoroutine(result):  # Allow async hooks
-                    await result
-            return response
+            if func is None:
+                return response
+            return await call_after_request_hook(func, response)
 
     def has_request_context(self) -> bool:
         if has_request_context is None:
@@ -443,7 +445,7 @@ class QuartDashServer(BaseDashServer[Quart]):
             downlink = body.get("streamDownlink")
             if downlink is not None:
                 connection_id = get_stream_connection_id()
-                if connection_id is None:
+                if connection_id is None or not dash_app.shared_storage_enabled:
                     return Response(status=403)  # type: ignore[return-value]
                 marker = async_downlink_marker(
                     dash_app.shared_storage,
@@ -820,13 +822,18 @@ class QuartDashServer(BaseDashServer[Quart]):
 
 class QuartRequestAdapter(RequestAdapter):
     def __init__(self) -> None:
-        self._request = request  # type: ignore[assignment]
+        # Inside a before_websocket hook there is no request, only the websocket.
+        self._request = (  # type: ignore[assignment]
+            websocket
+            if not has_request_context() and has_websocket_context()
+            else request
+        )
         if self._request is None:
             raise RuntimeError("Quart not installed; cannot access request context")
 
     @property
     def context(self):
-        if not has_request_context():
+        if not (has_request_context() or has_websocket_context()):
             raise RuntimeError("No active request in context")
         return quart_g
 

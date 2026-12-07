@@ -2,6 +2,8 @@ import collections
 import hashlib
 import inspect
 import logging
+import re
+import threading
 import warnings
 from functools import wraps
 from typing import Callable, Optional, Any, List, Tuple, Union, Dict, TypeVar, cast
@@ -75,7 +77,7 @@ Params = ParamSpec("Params")
 ReturnVar = TypeVar("ReturnVar")
 
 
-# pylint: disable=too-many-locals,too-many-arguments
+# pylint: disable=too-many-locals, too-many-arguments, too-many-positional-arguments
 def callback(
     *_args,
     background: bool = False,
@@ -335,7 +337,7 @@ def clientside_callback(clientside_function: ClientsideFuncType, *args, **kwargs
     )
 
 
-# pylint: disable=too-many-arguments
+# pylint: disable=too-many-arguments, too-many-positional-arguments
 def insert_callback(
     callback_list,
     callback_map,
@@ -464,11 +466,14 @@ def get_request_end_id(secret: bytes):
     request; this verifies the signature and returns the underlying end_id so
     background handles can be checked against it.
     """
+    return _callback_signing.unsign(
+        secret, _callback_signing.END_SCOPE, _request_end_token()
+    )
+
+
+def _request_end_token():
     adapter = get_app().backend.request_adapter()
-    if not adapter:
-        return None
-    token = adapter.args.get("endId")
-    return _callback_signing.unsign(secret, _callback_signing.END_SCOPE, token)
+    return adapter.args.get("endId") if adapter else None
 
 
 def get_stream_connection_id() -> "str | None":
@@ -482,11 +487,47 @@ def get_stream_connection_id() -> "str | None":
     forged token yields ``None``, and the backend refuses the request (403).
 
     ``end_id`` is signed with the server secret, so across worker processes every
-    worker must resolve the same secret: set a ``secret_key`` on the server, or
-    cross-worker stream requests will not verify. Single-process apps are fine
-    with no configuration.
+    worker must resolve the same secret: set a ``secret_key`` on the server or
+    the ``DASH_SECRET_KEY`` environment variable, or cross-worker stream requests
+    will not verify. Single-process apps are fine with no configuration.
+
+    The renderer also sends a ``downlinkId`` it picks fresh for each run of
+    streams, giving every run its own topic (``<end_id>:<downlinkId>``). A run
+    then never resumes a cursor into a topic the store released while the page
+    sat idle. It only partitions the page's own space, so it needs no signing.
     """
-    return get_request_end_id(_get_signing_secret())
+    end_id = get_request_end_id(_get_signing_secret())
+    if end_id is None:
+        if _request_end_token():
+            _warn_unverified_stream_token()
+        return None
+    downlink_id = get_app().backend.request_adapter().args.get("downlinkId")
+    if not downlink_id:
+        return end_id
+    if not _DOWNLINK_ID_RE.fullmatch(downlink_id):
+        return None
+    return f"{end_id}:{downlink_id}"
+
+
+_DOWNLINK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_stream_token_warning_lock = threading.Lock()
+_stream_token_warned = False
+
+
+def _warn_unverified_stream_token():
+    # Once per process: a secret mismatch fails every cross-worker request.
+    global _stream_token_warned  # pylint: disable=global-statement
+    with _stream_token_warning_lock:
+        if _stream_token_warned:
+            return
+        _stream_token_warned = True
+    get_app().logger.warning(
+        "A streaming request was refused (403): its stream token failed "
+        "verification. On multi-worker or multi-pod deployments this usually "
+        "means the workers do not share a signing secret (or the server "
+        "restarted since the page loaded); set server.secret_key or the "
+        "DASH_SECRET_KEY environment variable."
+    )
 
 
 def _get_signing_secret() -> bytes:
@@ -535,57 +576,64 @@ def _setup_background_callback(
     if not callback_manager:
         return to_json({"error": "No background callback manager configured"})
 
-    progress_outputs = background.get("progress")
+    try:
+        progress_outputs = background.get("progress")
 
-    cache_ignore_triggered = background.get("cache_ignore_triggered", True)
+        cache_ignore_triggered = background.get("cache_ignore_triggered", True)
 
-    cache_key = callback_manager.build_cache_key(
-        func,
-        func_args if func_args else func_kwargs,
-        background.get("cache_args_to_ignore", []),
-        None if cache_ignore_triggered else callback_ctx.get("triggered_inputs", []),
-    )
-    job_fn = callback_manager.func_registry.get(background_key)
-    ctx_value = AttributeDict(**context_value.get())
-    ctx_value.ignore_register_page = True
-    ctx_value.pop("background_callback_manager")
-    ctx_value.pop("dash_response")
+        cache_key = callback_manager.build_cache_key(
+            func,
+            func_args if func_args else func_kwargs,
+            background.get("cache_args_to_ignore", []),
+            None
+            if cache_ignore_triggered
+            else callback_ctx.get("triggered_inputs", []),
+            callback_key=background_key,
+        )
+        job_fn = callback_manager.func_registry.get(background_key)
+        ctx_value = AttributeDict(**context_value.get())
+        ctx_value.ignore_register_page = True
+        ctx_value.pop("background_callback_manager")
+        ctx_value.pop("dash_response")
 
-    args_value = ctx_value.get("args")
-    if args_value is not None and not isinstance(args_value, dict):
-        ctx_value["args"] = dict(args_value)
+        args_value = ctx_value.get("args")
+        if args_value is not None and not isinstance(args_value, dict):
+            ctx_value["args"] = dict(args_value)
 
-    job = callback_manager.call_job_fn(
-        cache_key,
-        job_fn,
-        func_args if func_args else func_kwargs,
-        ctx_value,
-    )
+        job = callback_manager.call_job_fn(
+            cache_key,
+            job_fn,
+            func_args if func_args else func_kwargs,
+            ctx_value,
+        )
 
-    # Sign the handles before handing them to the browser so they cannot be
-    # forged (arbitrary pid kill / arbitrary cache read) or replayed from
-    # another page load. The renderer treats them as opaque strings.
-    secret = _get_signing_secret()
-    end_id = get_request_end_id(secret)
-    data = {
-        "cacheKey": _callback_signing.sign(
-            secret, _callback_signing.cache_scope(end_id), cache_key
-        ),
-        "job": _callback_signing.sign(
-            secret, _callback_signing.job_scope(end_id), str(job)
-        ),
-    }
-
-    cancel = background.get("cancel")
-    if cancel:
-        data["cancel"] = cancel
-
-    progress_default = background.get("progressDefault")
-    if progress_default:
-        data["progressDefault"] = {
-            str(o): x for o, x in zip(progress_outputs, progress_default)
+        # Sign the handles before handing them to the browser so they cannot be
+        # forged (arbitrary pid kill / arbitrary cache read) or replayed from
+        # another page load. The renderer treats them as opaque strings.
+        secret = _get_signing_secret()
+        end_id = get_request_end_id(secret)
+        data = {
+            "cacheKey": _callback_signing.sign(
+                secret, _callback_signing.cache_scope(end_id), cache_key
+            ),
+            "job": _callback_signing.sign(
+                secret, _callback_signing.job_scope(end_id), str(job)
+            ),
         }
-    return to_json(data)
+
+        cancel = background.get("cancel")
+        if cancel:
+            data["cancel"] = cancel
+
+        progress_default = background.get("progressDefault")
+        if progress_default:
+            data["progressDefault"] = {
+                str(o): x for o, x in zip(progress_outputs, progress_default)
+            }
+        return to_json(data)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Error setting up background callback")
+        return to_json({"error": "Error setting up background callback"})
 
 
 def _read_request_handles():
@@ -635,6 +683,7 @@ def _update_background_callback(
     kwargs,
     background,
     multi,
+    output_spec,
     cache_key=None,
     job_id=None,
 ):
@@ -663,6 +712,7 @@ def _update_background_callback(
         error_handler,
         callback_ctx,
         multi,
+        output_spec,
         cache_key=cache_key,
         job_id=job_id,
     )
@@ -675,6 +725,7 @@ def _handle_rest_background_callback(
     error_handler,
     callback_ctx,
     multi,
+    output_spec,
     has_update=False,
     cache_key=None,
     job_id=None,
@@ -683,7 +734,10 @@ def _handle_rest_background_callback(
     job_running = callback_manager.job_running(job_id) if job_id is not None else False
     if not job_running and output_value is callback_manager.UNDEFINED:
         # Job canceled -> no output to close the loop.
-        output_value = NoUpdate()
+        if output_spec:
+            output_value = NoUpdate()
+        else:
+            output_value = None
 
     elif isinstance(output_value, dict) and "background_callback_error" in output_value:
         error = output_value.get("background_callback_error", {})
@@ -693,7 +747,7 @@ def _handle_rest_background_callback(
         if error_handler:
             output_value = error_handler(exc)
 
-            if output_value is None:
+            if output_value is None and output_spec:
                 output_value = NoUpdate()
             # set_props from the error handler uses the original ctx
             # instead of manager.get_updated_props since it runs in the
@@ -742,6 +796,7 @@ def _prepare_response(
     component_ids: dict = collections.defaultdict(dict)
 
     if has_output:
+        is_no_update = NoUpdate.is_no_update(output_value)
         if not multi:
             output_value, output_spec = [output_value], [output_spec]
             flat_output_values = output_value
@@ -750,13 +805,13 @@ def _prepare_response(
                 # For multi-output, allow top-level collection to be
                 # list or tuple
                 output_value = list(output_value)
-            if NoUpdate.is_no_update(output_value):
+            if is_no_update:
                 flat_output_values = [output_value]
             else:
                 # Flatten grouping and validate grouping structure
                 flat_output_values = flatten_grouping(output_value, output)
 
-        if not NoUpdate.is_no_update(output_value):
+        if not is_no_update:
             _validate.validate_multi_return(
                 output_spec, flat_output_values, callback_id
             )
@@ -774,7 +829,7 @@ def _prepare_response(
                     component_ids[id_str][prop] = vali
 
     else:
-        if output_value is not None:
+        if output_value is not None and not NoUpdate.is_no_update(output_value):
             raise InvalidCallbackReturnValue(
                 f"No-output callback received return value: {output_value}"
             )
@@ -927,13 +982,21 @@ def register_callback(
                         )
 
                     output_value, has_update, skip = _update_background_callback(
-                        error_handler, callback_ctx, response, kwargs, background, multi
+                        error_handler,
+                        callback_ctx,
+                        response,
+                        kwargs,
+                        background,
+                        multi,
+                        output_spec,
                     )
                     if skip:
                         return output_value
                 else:
                     output_value = _invoke_callback(func, *func_args, **func_kwargs)  # type: ignore[reportArgumentType]
             except PreventUpdate:
+                if _set_side_update(callback_ctx, response):
+                    return to_json(response)
                 raise
             except Exception as err:  # pylint: disable=broad-exception-caught
                 if error_handler:
@@ -941,6 +1004,7 @@ def register_callback(
                     if output_value is None and output_spec:
                         output_value = NoUpdate()
                 else:
+                    print(err)
                     raise err
 
             _prepare_response(
@@ -983,6 +1047,7 @@ def register_callback(
             )
 
             response: CallbackExecutionResponse = {"multi": True}
+            jsonResponse: Optional[str] = None
 
             try:
                 if background is not None:
@@ -998,7 +1063,13 @@ def register_callback(
                             callback_ctx,
                         )
                     output_value, has_update, skip = _update_background_callback(
-                        error_handler, callback_ctx, response, kwargs, background, multi
+                        error_handler,
+                        callback_ctx,
+                        response,
+                        kwargs,
+                        background,
+                        multi,
+                        output_spec,
                     )
                     if skip:
                         return output_value
@@ -1007,6 +1078,8 @@ def register_callback(
                         func, *func_args, **func_kwargs
                     )
             except PreventUpdate:
+                if _set_side_update(callback_ctx, response):
+                    return to_json(response)
                 raise
             except Exception as err:  # pylint: disable=broad-exception-caught
                 if error_handler:
@@ -1133,6 +1206,9 @@ def register_callback(
                         return
                     if frame is not None:
                         yield frame
+                response = {"multi": True}
+                if _set_side_update(callback_ctx, response):
+                    yield response
                 yield {"done": True}
             finally:
                 await user_gen.aclose()

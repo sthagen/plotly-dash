@@ -4,6 +4,7 @@ from contextvars import copy_context, ContextVar
 import asyncio
 import concurrent.futures
 import json
+import logging
 import queue
 from typing import TYPE_CHECKING, Any, Callable, Dict, List
 import sys
@@ -23,9 +24,11 @@ try:
     from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
     from fastapi.staticfiles import StaticFiles
     from starlette.responses import Response as StarletteResponse
-    from starlette.datastructures import MutableHeaders
-    from starlette.types import ASGIApp, Scope, Receive, Send
-    from starlette.websockets import WebSocket, WebSocketDisconnect
+    from starlette.datastructures import Headers, MutableHeaders
+    from starlette.exceptions import HTTPException
+    from starlette.requests import HTTPConnection
+    from starlette.types import ASGIApp, Message, Scope, Receive, Send
+    from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
     import uvicorn
 except ImportError as _err:
     raise ImportError(
@@ -71,10 +74,12 @@ from .ws import (
     make_stream_frame_emitter,
     shutdown_ws_connection,
 )
-from ._utils import format_traceback_html
+from ._utils import call_after_request_hook, format_traceback_html
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from dash import Dash
+
+logger = logging.getLogger(__name__)
 
 
 def _run_subprocess(args, env):
@@ -148,6 +153,43 @@ def get_current_request() -> Request:
 _ENV_CONFIG = "_DASH_FASTAPI_CONFIG"
 
 
+def _replay_body(body: bytes, receive: Receive) -> Receive:
+    """ASGI receive that sends an already read request body once."""
+    sent = False
+
+    async def replay():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return replay
+
+
+def _hook_response(result: Any) -> StarletteResponse:
+    """Turn a before_request hook's return value into a response, following the
+    Flask/Quart contract: a response, a body, ``(body, status)``,
+    ``(body, headers)`` or ``(body, status, headers)``."""
+    if isinstance(result, StarletteResponse):
+        return result
+    status, headers = 200, None
+    if isinstance(result, tuple):
+        if len(result) == 3:
+            result, status, headers = result
+        elif isinstance(result[1], (dict, Headers, list, tuple)):
+            result, headers = result
+        else:
+            result, status = result
+    if isinstance(status, str):
+        status = int(status.split(" ", 1)[0])
+    if isinstance(headers, (list, tuple)):
+        headers = dict(headers)
+    if isinstance(result, (dict, list)):
+        return JSONResponse(content=result, status_code=status, headers=headers)
+    return Response(content=result, status_code=status, headers=headers)
+
+
 class DashMiddleware:  # pylint: disable=too-few-public-methods
     """Consolidated middleware for all Dash/FastAPI integration needs."""
 
@@ -157,14 +199,14 @@ class DashMiddleware:  # pylint: disable=too-few-public-methods
         dash_app: Dash,
         dash_server: FastAPIDashServer,
         before_request_funcs: list,
-        after_request_func: Callable | None = None,
+        after_request_funcs: list,
         enable_timing: bool = False,
     ) -> None:
         self.app = app
         self.dash_app = dash_app
         self.dash_server = dash_server
         self.before_request_funcs = before_request_funcs
-        self.after_request_func = after_request_func
+        self.after_request_funcs = after_request_funcs
         self.enable_timing = enable_timing
         self._dev_tools_initialized = False
 
@@ -176,40 +218,79 @@ class DashMiddleware:  # pylint: disable=too-few-public-methods
                 self.dash_app.enable_dev_tools(**config, first_run=False)
             self._dev_tools_initialized = True
 
-    async def _setup_timing(self, request: Request) -> None:
-        """Set up timing information for the request."""
+    async def _setup_timing(self, request: Request) -> bytes | None:
+        """Set up timing information for the request.
+
+        Returns the request body when it had to be read to parse the JSON.
+        """
+        body = None
+        request.state.json_body = None
         try:
-            request.state.json_body = (
-                await request.json()
-                if request.headers.get("content-type", "").startswith(
-                    "application/json"
-                )
-                else None
-            )
+            if request.headers.get("content-type", "").startswith("application/json"):
+                body = await request.body()
+                request.state.json_body = json.loads(body)
         except Exception:  # pylint: disable=broad-exception-caught
             request.state.json_body = None
         if self.enable_timing:
             request.state.timing_information = {
                 "__dash_server": {"dur": time.time(), "desc": None}
             }
+        return body
 
-    async def _run_before_hooks(self) -> None:
-        """Run all before-request hooks."""
+    async def _run_before_hooks(self) -> Any:
+        """Run the before-request hooks, returning the first non-None result."""
         for func in self.before_request_funcs:
-            if inspect.iscoroutinefunction(func):
-                result = await func()
-            else:
-                result = func()
+            result = func()
+            if inspect.isawaitable(result):
+                result = await result
             if result is not None:
                 return result
+        return None
 
-    async def _run_after_hooks(self) -> None:
-        """Run after-request hook if configured."""
-        if self.after_request_func is not None:
-            if inspect.iscoroutinefunction(self.after_request_func):
-                await self.after_request_func()
-            else:
-                self.after_request_func()
+    async def _run_after_hooks(self, response: StarletteResponse) -> Any:
+        for func in reversed(self.after_request_funcs):
+            response = await call_after_request_hook(func, response)
+        return response
+
+    def _after_hooks_send(
+        self, request: Request, scope: Scope, receive: Receive, send: Send
+    ) -> Send:
+        """Wrap ``send`` so the after_request hooks see the response before its
+        headers go out, and can edit it or swap it for another one."""
+        if not self.after_request_funcs:
+            return send
+        hooks_ran = replaced = False
+
+        async def hooked_send(message: Message) -> None:
+            nonlocal hooks_ran, replaced
+            if replaced:
+                return
+            # Hooks run once: an error response sent after a hook raised
+            # goes out as is.
+            if message["type"] != "http.response.start" or hooks_ran:
+                await send(message)
+                return
+            hooks_ran = True
+            original = Response(status_code=message["status"])
+            original.raw_headers = list(message.get("headers", []))
+            token = set_current_request(request)
+            try:
+                response = await self._run_after_hooks(original)
+            finally:
+                reset_current_request(token)
+            if response is not original:
+                replaced = True
+                await _hook_response(response)(scope, receive, send)
+                return
+            await send(
+                {
+                    **message,
+                    "status": response.status_code,
+                    "headers": response.raw_headers,
+                }
+            )
+
+        return hooked_send
 
     def _finalize_timing(self, request: Request) -> dict | None:
         """Calculate final timing information and return headers to add."""
@@ -229,6 +310,12 @@ class DashMiddleware:  # pylint: disable=too-few-public-methods
         """Handle exceptions during request processing."""
         if isinstance(error, PreventUpdate):
             response = Response(status_code=204)
+        elif isinstance(error, HTTPException):
+            response = JSONResponse(
+                status_code=error.status_code,
+                content={"detail": error.detail},
+                headers=error.headers,
+            )
         elif self.dash_server.error_handling_mode in ["raise", "prune"]:
             tb = self.dash_server._get_traceback(None, error)  # pylint: disable=W0212
             response = Response(content=tb, media_type="text/html", status_code=500)
@@ -265,40 +352,86 @@ class DashMiddleware:  # pylint: disable=too-few-public-methods
             await self.app(scope, _receive_with_shutdown, send)
             return
 
-        # Non-HTTP/WebSocket scopes pass through
+        if scope["type"] == "websocket":
+            await self._gate_websocket(scope, receive, send)
+            return
+
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        # Non-Dash routes pass through to avoid consuming body stream
-        path = scope["path"]
-        prefix = self.dash_app.config.routes_pathname_prefix
-        dash_prefix = prefix.rstrip("/") + "/_dash-"
-        if (
-            not path.startswith(dash_prefix)
-            and path != prefix
-            and path != prefix.rstrip("/")
-        ):
-            await self.app(scope, receive, send)
-            return
-
-        # HTTP request handling
+        # before_request hooks run for every route, like Flask and Quart. Only
+        # Dash's own routes get their JSON body parsed and timing recorded, so
+        # user routes keep their raw body stream.
+        is_dash_route = self._is_dash_route(scope)
         request = Request(scope, receive=receive)
         token = set_current_request(request)
+        hooked_send = self._after_hooks_send(request, scope, receive, send)
 
         try:
-            await self._setup_timing(request)
-            await self._run_before_hooks()
+            body = None
+            if is_dash_route:
+                body = await self._setup_timing(request)
+            else:
+                request.state.json_body = None
 
-            await self.app(scope, receive, send)
+            denied = await self._run_before_hooks()
+            if denied is not None:
+                await _hook_response(denied)(scope, receive, hooked_send)
+                return
 
-            await self._run_after_hooks()
+            if not is_dash_route:
+                # User routes keep their own error handling.
+                reset_current_request(token)
+                token = None
+                await self.app(scope, receive, hooked_send)
+                return
+
+            if body is not None:
+                # The body stream is consumed, replay it for handlers reading it.
+                receive = _replay_body(body, receive)
+            await self.app(scope, receive, hooked_send)
+
             self._finalize_timing(request)
 
         except Exception as e:  # pylint: disable=W0718
-            await self._handle_error(e, scope, receive, send)
+            await self._handle_error(e, scope, receive, hooked_send)
+        finally:
+            if token is not None:
+                reset_current_request(token)
+
+    def _is_dash_route(self, scope: Scope) -> bool:
+        path = scope["path"]
+        # When mounted under a parent app the path still carries the mount
+        # prefix, which Starlette also reports as root_path.
+        root_path = scope.get("root_path", "")
+        if root_path and (path == root_path or path.startswith(root_path + "/")):
+            path = path[len(root_path) :] or "/"
+        prefix = self.dash_app.config.routes_pathname_prefix
+        return (
+            path.startswith(prefix.rstrip("/") + "/_dash-")
+            or path in (prefix, prefix.rstrip("/"))
+            or path in self.dash_app.routes
+        )
+
+    async def _gate_websocket(self, scope: Scope, receive: Receive, send: Send):
+        """Run the before_request hooks on the WebSocket handshake so the
+        WebSocket callback transport has the same access check as HTTP."""
+        connection = HTTPConnection(scope)
+        connection.state.json_body = None
+        token = set_current_request(connection)
+        try:
+            denied = await self._run_before_hooks()
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("before_request hook failed, rejecting WebSocket")
+            denied = True
         finally:
             reset_current_request(token)
+        if denied is not None:
+            # Closing before accept makes the server reject the handshake (403).
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await self.app(scope, receive, send)
 
 
 class FastAPIDashServer(BaseDashServer[FastAPI]):
@@ -312,7 +445,7 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
         self.request_adapter = FastAPIRequestAdapter
         self.response_adapter = FastAPIResponseAdapter
         self._before_request_funcs: List[Callable[[], Any]] = []
-        self._after_request_func: Callable[[], Any] | None = None
+        self._after_request_funcs: List[Callable[[], Any]] = []
         self._enable_timing = False
 
     def __call__(self, *args: Any, **kwargs: Any):
@@ -421,7 +554,8 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
             self._before_request_funcs.append(func)
 
     def after_request(self, func: Callable[[], Any] | None):
-        self._after_request_func = func
+        if func is not None:
+            self._after_request_funcs.append(func)
 
     def has_request_context(self) -> bool:
         try:
@@ -508,6 +642,12 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
             ]
             if kwargs.get("reload"):
                 uvicorn_args.append("--reload")
+                for directory in kwargs.get("reload_dirs") or []:
+                    uvicorn_args.extend(["--reload-dir", str(directory)])
+                for pattern in kwargs.get("reload_excludes") or []:
+                    uvicorn_args.extend(["--reload-exclude", str(pattern)])
+                for pattern in kwargs.get("reload_includes") or []:
+                    uvicorn_args.extend(["--reload-include", str(pattern)])
 
             dev_tools = dash_app._dev_tools  # pylint: disable=W0212
             config = dict(
@@ -616,7 +756,7 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
             downlink = body.get("streamDownlink")
             if downlink is not None:
                 connection_id = get_stream_connection_id()
-                if connection_id is None:
+                if connection_id is None or not dash_app.shared_storage_enabled:
                     return Response(status_code=403)
                 return _ndjson_response(
                     async_downlink_marker(
@@ -741,7 +881,7 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
             dash_app=dash_app,
             dash_server=self,
             before_request_funcs=self._before_request_funcs,
-            after_request_func=self._after_request_func,
+            after_request_funcs=self._after_request_funcs,
             enable_timing=self._enable_timing,
         )
 
@@ -874,7 +1014,9 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
             )
 
             try:
-                while True:
+                # The sender task may have already seen the disconnect, and
+                # receive_json then raises RuntimeError, not WebSocketDisconnect.
+                while websocket.application_state == WebSocketState.CONNECTED:
                     message = await websocket.receive_json()
 
                     # Call websocket_message hooks
@@ -885,7 +1027,10 @@ class FastAPIDashServer(BaseDashServer[FastAPI]):
                         default_reason="Message rejected",
                     )
                     if rejection:
-                        await websocket.close(code=rejection[0], reason=rejection[1])
+                        if websocket.application_state == WebSocketState.CONNECTED:
+                            await websocket.close(
+                                code=rejection[0], reason=rejection[1]
+                            )
                         return
 
                     msg_type = message.get("type")
